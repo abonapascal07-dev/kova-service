@@ -57,7 +57,7 @@ async function checkSafeBrowsing(targetUrl) {
 
   try {
     const res = await fetch(
-      `https://googleapis.com{encodeURIComponent(apiKey)}`,
+      `https://safebrowsing.googleapis.com/v4/threatMatches:find?key=${encodeURIComponent(apiKey)}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -101,7 +101,7 @@ async function fetchDomainAge(hostname) {
   const timeout = setTimeout(() => controller.abort(), 5000);
 
   try {
-    const res = await fetch(`https://rdap.org{encodeURIComponent(rootDomain)}`, {
+    const res = await fetch(`https://rdap.org/domain/${encodeURIComponent(rootDomain)}`, {
       signal: controller.signal,
       headers: { Accept: "application/rdap+json, application/json" }
     });
@@ -176,7 +176,7 @@ Données: ${JSON.stringify(payload)}`;
 
   try {
     const res = await fetch(
-      "https://googleapis.com",
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
       {
         method: "POST",
         headers: {
@@ -313,3 +313,37 @@ app.post("/api/check", async (req, res) => {
   if (domainAge.ageDays !== null && domainAge.ageDays < 30) {
     score += 40;
     reasons.push(`Domaine très récent (${domainAge.ageDays} jours)`);
+  } else if (domainAge.ageDays !== null && domainAge.ageDays < 180) {
+    score += 15;
+    reasons.push(`Domaine récent (${domainAge.ageDays} jours)`);
+  }
+
+  if (/(free-spin|bonus-vip|login-verify|claim-reward|whatsapp-promo|gift-card)/i.test(parsed.pathname + parsed.search)) {
+    score += 35;
+    reasons.push("Mots-clés fréquents dans les arnaques / fausses promos");
+  }
+
+  if (!signals.reachable) {
+    score += 25;
+    reasons.push("Site injoignable ou bloqué au test HTTP");
+  } else if (!signals.blockedByWaf) {
+    if (!signals.hasTerms) { score += 10; reasons.push("Conditions / CGV non détectées"); }
+    if (!signals.hasPrivacy) { score += 10; reasons.push("Politique de confidentialité non détectée"); }
+  }
+
+  const verdict = safeBrowsing.flagged || impersonation || score >= 60 ? "HIGH_RISK" : score >= 30 ? "CAUTION" : "LOW_RISK";
+  return res.json({
+    valid: true,
+    domain: host,
+    score: Math.min(100, score),
+    verdict,
+    reasons: reasons.length ? reasons : ["Vérifications techniques de base OK"],
+    safeBrowsing,
+    domainAge,
+    signals,
+    source: "safebrowsing+heuristics+rdap"
+  });
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`kova-service listening on ${PORT}`));
