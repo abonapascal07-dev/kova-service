@@ -4,7 +4,6 @@ const app = express();
 app.use(express.json());
 app.use(express.static("public"));
 
-// 1. Liste blanche de vos partenaires officiels (Trusted Safe Partners)
 const TRUSTED_DOMAINS = [
   "jumia.com",
   "jumia.com.ng",
@@ -39,7 +38,6 @@ function extractRootDomain(hostname) {
     : lastTwo;
 }
 
-// Détection des imitations de marques connues (ex: jumia-promo.com, amaz0n.com)
 function detectBrandImpersonation(rootDomain) {
   const protectedBrands = ["jumia", "amazon", "aliexpress", "konga", "paypal", "binance"];
   for (const brand of protectedBrands) {
@@ -59,7 +57,7 @@ async function checkSafeBrowsing(targetUrl) {
 
   try {
     const res = await fetch(
-      `https://safebrowsing.googleapis.com/v4/threatMatches:find?key=${encodeURIComponent(apiKey)}`,
+      `https://googleapis.com{encodeURIComponent(apiKey)}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -103,7 +101,7 @@ async function fetchDomainAge(hostname) {
   const timeout = setTimeout(() => controller.abort(), 5000);
 
   try {
-    const res = await fetch(`https://rdap.org/domain/${encodeURIComponent(rootDomain)}`, {
+    const res = await fetch(`https://rdap.org{encodeURIComponent(rootDomain)}`, {
       signal: controller.signal,
       headers: { Accept: "application/rdap+json, application/json" }
     });
@@ -138,18 +136,15 @@ async function fetchPageSignals(targetUrl) {
       redirect: "follow",
       signal: controller.signal,
       headers: {
-        // User-Agent réaliste pour éviter d'être bloqué comme un robot
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
         "Accept-Language": "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7"
       }
     });
 
-    // Si le site bloque les robots (403/429), on ne le pénalise pas faussement
     if (res.status === 403 || res.status === 429) {
       return { reachable: true, blockedByWaf: true, status: res.status };
     }
 
-    // Lecture jusqu'à 150 000 caractères pour atteindre le bas de page (footer)
     const html = (await res.text()).slice(0, 150000);
     const titleMatch = html.match(/<title[^>]*>([^<]*)<\/title>/i);
     return {
@@ -181,7 +176,7 @@ Données: ${JSON.stringify(payload)}`;
 
   try {
     const res = await fetch(
-      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+      "https://googleapis.com",
       {
         method: "POST",
         headers: {
@@ -208,7 +203,6 @@ app.post("/api/check", async (req, res) => {
   const raw = String(req.body?.url || "").trim();
   if (!raw) return res.status(400).json({ error: "Champ 'url' requis" });
 
-  // Gestion si l'utilisateur entre un numéro de téléphone WhatsApp (ex: +2348012345678)
   if (/^\+?[0-9\s\-()]{8,20}$/.test(raw)) {
     const cleanPhone = raw.replace(/[^\d+]/g, "");
     return res.json({
@@ -251,7 +245,6 @@ app.post("/api/check", async (req, res) => {
 
   const rootDomain = extractRootDomain(host);
 
-  // Vérification immédiate : Est-ce un partenaire officiel (Trusted Safe Partner) ?
   if (TRUSTED_DOMAINS.includes(rootDomain)) {
     return res.json({
       valid: true,
@@ -263,7 +256,6 @@ app.post("/api/check", async (req, res) => {
     });
   }
 
-  // Vérification d'imitation de marque (ex: jumia-shop.com)
   const impersonation = detectBrandImpersonation(rootDomain);
 
   const [safeBrowsing, domainAge, signals] = await Promise.all([
@@ -300,3 +292,24 @@ app.post("/api/check", async (req, res) => {
       safeBrowsing,
       domainAge,
       signals,
+      source: "safebrowsing+gemini+rdap+signals"
+    });
+  }
+
+  const reasons = [];
+  let score = parsed.protocol === "https:" ? 10 : 40;
+  if (parsed.protocol !== "https:") reasons.push("Pas de connexion sécurisée (HTTPS)");
+
+  if (impersonation) {
+    score = 100;
+    reasons.unshift(impersonation);
+  }
+
+  if (safeBrowsing.flagged) {
+    score = 100;
+    reasons.unshift(`Signalé par Google Safe Browsing (${safeBrowsing.matches.join(", ") || "menace"})`);
+  }
+
+  if (domainAge.ageDays !== null && domainAge.ageDays < 30) {
+    score += 40;
+    reasons.push(`Domaine très récent (${domainAge.ageDays} jours)`);
