@@ -176,6 +176,12 @@
       document.getElementById("resultDomain").textContent = data.domain || rawUrl;
       list.innerHTML = "";
 
+      if (data.domainAge && data.domainAge.registrationDate) {
+        const ageLi = document.createElement("li");
+        ageLi.textContent = `Site créé le ${data.domainAge.registrationDate} (${data.domainAge.ageDays} jours)`;
+        list.appendChild(ageLi);
+      }
+
       const reasons = (data.reasons && data.reasons.length) ? data.reasons : ["Aucun signal critique détecté sur les vérifications de base."];
       reasons.forEach(r => {
         const li = document.createElement("li");
