@@ -24,6 +24,53 @@ function extractRootDomain(hostname) {
     : lastTwo;
 }
 
+async function checkSafeBrowsing(targetUrl) {
+  const apiKey = process.env.SAFE_BROWSING_API_KEY;
+  if (!apiKey) return { enabled: false, flagged: false, matches: [] };
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+
+  try {
+    const res = await fetch(
+      `https://safebrowsing.googleapis.com/v4/threatMatches:find?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          client: { clientId: "kova-service", clientVersion: "1.0.0" },
+          threatInfo: {
+            threatTypes: [
+              "MALWARE",
+              "SOCIAL_ENGINEERING",
+              "UNWANTED_SOFTWARE",
+              "POTENTIALLY_HARMFUL_APPLICATION"
+            ],
+            platformTypes: ["ANY_PLATFORM"],
+            threatEntryTypes: ["URL"],
+            threatEntries: [{ url: targetUrl }]
+          }
+        })
+      }
+    );
+
+    if (!res.ok) return { enabled: true, flagged: false, matches: [] };
+    const data = await res.json();
+    const matches = Array.isArray(data.matches) ? data.matches : [];
+    const threatTypes = [...new Set(matches.map(m => m.threatType).filter(Boolean))];
+    return {
+      enabled: true,
+      flagged: matches.length > 0,
+      matches: threatTypes
+    };
+  } catch {
+    return { enabled: true, flagged: false, matches: [] };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function fetchDomainAge(hostname) {
   const rootDomain = extractRootDomain(hostname);
   const controller = new AbortController();
@@ -88,7 +135,8 @@ async function analyzeWithGemini(payload) {
   if (!apiKey) return null;
 
   const prompt = `Analyse ce lien (boutique en ligne, casino, WhatsApp ou réseau) pour détecter des signaux d'arnaque.
-Tiens compte de l'âge du domaine (ageDays) et des signaux techniques. Un vieux domaine n'est jamais une garantie à 100%, un domaine très récent (< 30 jours) est un fort signal de risque.
+Tiens compte de Google Safe Browsing (safeBrowsing.flagged), de l'âge du domaine (ageDays) et des signaux techniques.
+Si safeBrowsing.flagged est true, le verdict doit être HIGH_RISK.
 Réponds UNIQUEMENT en JSON valide: {"score":0-100,"verdict":"LOW_RISK|CAUTION|HIGH_RISK","reasons":["..."]}
 Données: ${JSON.stringify(payload)}`;
 
@@ -146,33 +194,48 @@ app.post("/api/check", async (req, res) => {
     });
   }
 
-  const [domainAge, signals] = await Promise.all([
+  const [safeBrowsing, domainAge, signals] = await Promise.all([
+    checkSafeBrowsing(parsed.toString()),
     fetchDomainAge(host),
     fetchPageSignals(parsed.toString())
   ]);
 
   const ai = await analyzeWithGemini({
     url: parsed.toString(),
+    safeBrowsing,
     domainAge,
     signals
   });
 
   if (ai && typeof ai.score === "number" && ai.verdict) {
+    const verdict = safeBrowsing.flagged ? "HIGH_RISK" : ai.verdict;
+    const score = safeBrowsing.flagged ? 100 : Math.max(0, Math.min(100, ai.score));
+    const reasons = Array.isArray(ai.reasons) ? [...ai.reasons] : [];
+    if (safeBrowsing.flagged) {
+      reasons.unshift(`Signalé par Google Safe Browsing (${safeBrowsing.matches.join(", ") || "menace"})`);
+    }
+
     return res.json({
       valid: true,
       domain: host,
-      score: Math.max(0, Math.min(100, ai.score)),
-      verdict: ai.verdict,
-      reasons: Array.isArray(ai.reasons) ? ai.reasons.slice(0, 5) : [],
+      score,
+      verdict,
+      reasons: reasons.slice(0, 5),
+      safeBrowsing,
       domainAge,
       signals,
-      source: "gemini+rdap+signals"
+      source: "safebrowsing+gemini+rdap+signals"
     });
   }
 
   const reasons = [];
   let score = parsed.protocol === "https:" ? 10 : 40;
   if (parsed.protocol !== "https:") reasons.push("Pas de connexion sécurisée (HTTPS)");
+
+  if (safeBrowsing.flagged) {
+    score = 100;
+    reasons.unshift(`Signalé par Google Safe Browsing (${safeBrowsing.matches.join(", ") || "menace"})`);
+  }
 
   if (domainAge.ageDays !== null && domainAge.ageDays < 30) {
     score += 35;
@@ -195,18 +258,19 @@ app.post("/api/check", async (req, res) => {
     if (!signals.hasPrivacy) { score += 10; reasons.push("Politique de confidentialité non détectée"); }
   }
 
-  const verdict = score >= 60 ? "HIGH_RISK" : score >= 30 ? "CAUTION" : "LOW_RISK";
+  const verdict = safeBrowsing.flagged || score >= 60 ? "HIGH_RISK" : score >= 30 ? "CAUTION" : "LOW_RISK";
   return res.json({
     valid: true,
     domain: host,
     score: Math.min(100, score),
     verdict,
     reasons: reasons.length ? reasons : ["Vérifications techniques de base OK"],
+    safeBrowsing,
     domainAge,
     signals,
-    source: "heuristics+rdap"
+    source: "safebrowsing+heuristics+rdap"
   });
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`kova-service listening on ${PORT}`)); 
+app.listen(PORT, () => console.log(`kova-service listening on ${PORT}`));
