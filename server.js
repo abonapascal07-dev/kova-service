@@ -4,6 +4,21 @@ const app = express();
 app.use(express.json());
 app.use(express.static("public"));
 
+// 1. Liste blanche de vos partenaires officiels (Trusted Safe Partners)
+const TRUSTED_DOMAINS = [
+  "jumia.com",
+  "jumia.com.ng",
+  "jumia.ci",
+  "jumia.sn",
+  "jumia.co.ke",
+  "jumia.com.eg",
+  "amazon.com",
+  "amazon.fr",
+  "amazon.co.uk",
+  "aliexpress.com",
+  "konga.com"
+];
+
 function isBlockedHost(hostname) {
   const h = hostname.toLowerCase();
   if (h === "localhost" || h === "0.0.0.0" || h.endsWith(".local")) return true;
@@ -18,10 +33,21 @@ function extractRootDomain(hostname) {
   const parts = hostname.toLowerCase().replace(/^www\./, "").split(".");
   if (parts.length <= 2) return parts.join(".");
   const lastTwo = parts.slice(-2).join(".");
-  const multiTld = ["co.uk", "com.ng", "com.br", "co.za", "com.au"];
+  const multiTld = ["co.uk", "com.ng", "com.br", "co.za", "com.au", "co.ke", "com.eg"];
   return multiTld.includes(lastTwo) && parts.length >= 3
     ? parts.slice(-3).join(".")
     : lastTwo;
+}
+
+// Détection des imitations de marques connues (ex: jumia-promo.com, amaz0n.com)
+function detectBrandImpersonation(rootDomain) {
+  const protectedBrands = ["jumia", "amazon", "aliexpress", "konga", "paypal", "binance"];
+  for (const brand of protectedBrands) {
+    if (rootDomain.includes(brand) && !TRUSTED_DOMAINS.includes(rootDomain)) {
+      return `Imitation suspecte de la marque officielle "${brand}"`;
+    }
+  }
+  return null;
 }
 
 async function checkSafeBrowsing(targetUrl) {
@@ -106,25 +132,37 @@ async function fetchDomainAge(hostname) {
 
 async function fetchPageSignals(targetUrl) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 5000);
+  const timeout = setTimeout(() => controller.abort(), 6000);
   try {
     const res = await fetch(targetUrl, {
       redirect: "follow",
       signal: controller.signal,
-      headers: { "User-Agent": "KovaServiceBot/1.0" }
+      headers: {
+        // User-Agent réaliste pour éviter d'être bloqué comme un robot
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        "Accept-Language": "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7"
+      }
     });
-    const html = (await res.text()).slice(0, 12000);
+
+    // Si le site bloque les robots (403/429), on ne le pénalise pas faussement
+    if (res.status === 403 || res.status === 429) {
+      return { reachable: true, blockedByWaf: true, status: res.status };
+    }
+
+    // Lecture jusqu'à 150 000 caractères pour atteindre le bas de page (footer)
+    const html = (await res.text()).slice(0, 150000);
     const titleMatch = html.match(/<title[^>]*>([^<]*)<\/title>/i);
     return {
       reachable: true,
+      blockedByWaf: false,
       status: res.status,
       finalUrl: res.url,
       title: titleMatch ? titleMatch[1].trim() : "",
-      hasPrivacy: /privacy|confidentialit/i.test(html),
-      hasTerms: /terms|cgv|conditions/i.test(html)
+      hasPrivacy: /privacy|confidentialit|données personnelles/i.test(html),
+      hasTerms: /terms|cgv|cgu|conditions|mentions légales/i.test(html)
     };
   } catch {
-    return { reachable: false };
+    return { reachable: false, blockedByWaf: false };
   } finally {
     clearTimeout(timeout);
   }
@@ -135,8 +173,9 @@ async function analyzeWithGemini(payload) {
   if (!apiKey) return null;
 
   const prompt = `Analyse ce lien (boutique en ligne, casino, WhatsApp ou réseau) pour détecter des signaux d'arnaque.
-Tiens compte de Google Safe Browsing (safeBrowsing.flagged), de l'âge du domaine (ageDays) et des signaux techniques.
-Si safeBrowsing.flagged est true, le verdict doit être HIGH_RISK.
+Tiens compte de Google Safe Browsing (safeBrowsing.flagged), de l'âge du domaine (ageDays), des imitations de marques (impersonation) et des signaux techniques.
+Si safeBrowsing.flagged est true ou si impersonation est présent, le verdict doit être HIGH_RISK.
+Si signals.blockedByWaf est true, ne pénalise pas le site pour l'absence de CGV/Privacy.
 Réponds UNIQUEMENT en JSON valide: {"score":0-100,"verdict":"LOW_RISK|CAUTION|HIGH_RISK","reasons":["..."]}
 Données: ${JSON.stringify(payload)}`;
 
@@ -169,6 +208,22 @@ app.post("/api/check", async (req, res) => {
   const raw = String(req.body?.url || "").trim();
   if (!raw) return res.status(400).json({ error: "Champ 'url' requis" });
 
+  // Gestion si l'utilisateur entre un numéro de téléphone WhatsApp (ex: +2348012345678)
+  if (/^\+?[0-9\s\-()]{8,20}$/.test(raw)) {
+    const cleanPhone = raw.replace(/[^\d+]/g, "");
+    return res.json({
+      valid: true,
+      domain: cleanPhone,
+      score: 45,
+      verdict: "CAUTION",
+      reasons: [
+        "Numéro WhatsApp / téléphone détecté (impossible à vérifier via Google Safe Browsing)",
+        "Vérifiez l'identité du vendeur par appel vidéo avant tout paiement"
+      ],
+      source: "phone-check"
+    });
+  }
+
   const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
   let parsed;
   try {
@@ -194,6 +249,23 @@ app.post("/api/check", async (req, res) => {
     });
   }
 
+  const rootDomain = extractRootDomain(host);
+
+  // Vérification immédiate : Est-ce un partenaire officiel (Trusted Safe Partner) ?
+  if (TRUSTED_DOMAINS.includes(rootDomain)) {
+    return res.json({
+      valid: true,
+      domain: rootDomain,
+      score: 0,
+      verdict: "LOW_RISK",
+      reasons: ["Partenaire officiel vérifié (Trusted Safe Partner)", "Connexion HTTPS sécurisée"],
+      source: "trusted-whitelist"
+    });
+  }
+
+  // Vérification d'imitation de marque (ex: jumia-shop.com)
+  const impersonation = detectBrandImpersonation(rootDomain);
+
   const [safeBrowsing, domainAge, signals] = await Promise.all([
     checkSafeBrowsing(parsed.toString()),
     fetchDomainAge(host),
@@ -204,13 +276,17 @@ app.post("/api/check", async (req, res) => {
     url: parsed.toString(),
     safeBrowsing,
     domainAge,
-    signals
+    signals,
+    impersonation
   });
 
   if (ai && typeof ai.score === "number" && ai.verdict) {
-    const verdict = safeBrowsing.flagged ? "HIGH_RISK" : ai.verdict;
-    const score = safeBrowsing.flagged ? 100 : Math.max(0, Math.min(100, ai.score));
+    const forceHighRisk = safeBrowsing.flagged || Boolean(impersonation);
+    const verdict = forceHighRisk ? "HIGH_RISK" : ai.verdict;
+    const score = forceHighRisk ? 100 : Math.max(0, Math.min(100, ai.score));
     const reasons = Array.isArray(ai.reasons) ? [...ai.reasons] : [];
+
+    if (impersonation) reasons.unshift(impersonation);
     if (safeBrowsing.flagged) {
       reasons.unshift(`Signalé par Google Safe Browsing (${safeBrowsing.matches.join(", ") || "menace"})`);
     }
@@ -224,53 +300,3 @@ app.post("/api/check", async (req, res) => {
       safeBrowsing,
       domainAge,
       signals,
-      source: "safebrowsing+gemini+rdap+signals"
-    });
-  }
-
-  const reasons = [];
-  let score = parsed.protocol === "https:" ? 10 : 40;
-  if (parsed.protocol !== "https:") reasons.push("Pas de connexion sécurisée (HTTPS)");
-
-  if (safeBrowsing.flagged) {
-    score = 100;
-    reasons.unshift(`Signalé par Google Safe Browsing (${safeBrowsing.matches.join(", ") || "menace"})`);
-  }
-
-  if (domainAge.ageDays !== null && domainAge.ageDays < 30) {
-    score += 35;
-    reasons.push(`Domaine très récent (${domainAge.ageDays} jours)`);
-  } else if (domainAge.ageDays !== null && domainAge.ageDays < 180) {
-    score += 15;
-    reasons.push(`Domaine récent (${domainAge.ageDays} jours)`);
-  }
-
-  if (/(free-spin|bonus-vip|login-verify|claim-reward|whatsapp-promo|gift-card)/i.test(parsed.pathname + parsed.search)) {
-    score += 35;
-    reasons.push("Mots-clés fréquents dans les arnaques / fausses promos");
-  }
-
-  if (!signals.reachable) {
-    score += 25;
-    reasons.push("Site injoignable ou bloqué au test HTTP");
-  } else {
-    if (!signals.hasTerms) { score += 10; reasons.push("Conditions / CGV non détectées"); }
-    if (!signals.hasPrivacy) { score += 10; reasons.push("Politique de confidentialité non détectée"); }
-  }
-
-  const verdict = safeBrowsing.flagged || score >= 60 ? "HIGH_RISK" : score >= 30 ? "CAUTION" : "LOW_RISK";
-  return res.json({
-    valid: true,
-    domain: host,
-    score: Math.min(100, score),
-    verdict,
-    reasons: reasons.length ? reasons : ["Vérifications techniques de base OK"],
-    safeBrowsing,
-    domainAge,
-    signals,
-    source: "safebrowsing+heuristics+rdap"
-  });
-});
-
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`kova-service listening on ${PORT}`));
