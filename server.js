@@ -147,17 +147,29 @@ async function fetchPageSignals(targetUrl) {
 
     const html = (await res.text()).slice(0, 150000);
     const titleMatch = html.match(/<title[^>]*>([^<]*)<\/title>/i);
+    const lower = html.toLowerCase();
+
+    const category =
+      /(bet|casino|slots|poker|jackpot|odds|bookmaker|paris sportif)/i.test(lower + " " + targetUrl)
+        ? "casino_betting"
+        : /(cart|checkout|add to cart|panier|shipping|livraison|supplier|fournisseur)/i.test(lower)
+          ? "ecommerce_store"
+          : "general";
+
     return {
       reachable: true,
       blockedByWaf: false,
       status: res.status,
       finalUrl: res.url,
       title: titleMatch ? titleMatch[1].trim() : "",
+      category,
       hasPrivacy: /privacy|confidentialit|données personnelles/i.test(html),
-      hasTerms: /terms|cgv|cgu|conditions|mentions légales/i.test(html)
+      hasTerms: /terms|cgv|cgu|conditions|mentions légales/i.test(html),
+      hasShippingInfo: /shipping|delivery|livraison|retours|refund/i.test(html),
+      hasContactInfo: /mailto:|contact@|support@|adresse|address|whatsapp/i.test(html)
     };
   } catch {
-    return { reachable: false, blockedByWaf: false };
+    return { reachable: false, blockedByWaf: false, category: "unknown" };
   } finally {
     clearTimeout(timeout);
   }
@@ -167,10 +179,12 @@ async function analyzeWithGemini(payload) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return null;
 
-  const prompt = `Analyse ce lien (boutique en ligne, casino, WhatsApp ou réseau) pour détecter des signaux d'arnaque.
-Tiens compte de Google Safe Browsing (safeBrowsing.flagged), de l'âge du domaine (ageDays), des imitations de marques (impersonation) et des signaux techniques.
-Si safeBrowsing.flagged est true ou si impersonation est présent, le verdict doit être HIGH_RISK.
-Si signals.blockedByWaf est true, ne pénalise pas le site pour l'absence de CGV/Privacy.
+  const prompt = `Analyse ce lien (boutique en ligne, casino/pari, WhatsApp ou réseau).
+Règles strictes :
+- Si safeBrowsing.flagged est true ou impersonation est présent => HIGH_RISK.
+- Si category est "casino_betting" et qu'il n'y a pas de preuve de licence/réputation vérifiée => au minimum CAUTION (jamais LOW_RISK).
+- Si category est "ecommerce_store", précise dans reasons que la livraison réelle et le fournisseur ne peuvent pas être garantis sans preuves (avis indépendants, adresse, politique de retour).
+- Si domainAge.registrationDate est null, mentionne que la date de création n'a pas pu être vérifiée via RDAP.
 Réponds UNIQUEMENT en JSON valide: {"score":0-100,"verdict":"LOW_RISK|CAUTION|HIGH_RISK","reasons":["..."]}
 Données: ${JSON.stringify(payload)}`;
 
@@ -208,11 +222,11 @@ app.post("/api/check", async (req, res) => {
     return res.json({
       valid: true,
       domain: cleanPhone,
-      score: 45,
+      score: 55,
       verdict: "CAUTION",
       reasons: [
-        "Numéro WhatsApp / téléphone détecté (impossible à vérifier via Google Safe Browsing)",
-        "Vérifiez l'identité du vendeur par appel vidéo avant tout paiement"
+        "Numéro WhatsApp / téléphone : aucune preuve de livraison ni d'identité vérifiée",
+        "Demandez un paiement à la livraison ou un appel vidéo avant d'envoyer de l'argent"
       ],
       source: "phone-check"
     });
@@ -249,9 +263,12 @@ app.post("/api/check", async (req, res) => {
     return res.json({
       valid: true,
       domain: rootDomain,
-      score: 0,
+      score: 10,
       verdict: "LOW_RISK",
-      reasons: ["Partenaire officiel vérifié (Trusted Safe Partner)", "Connexion HTTPS sécurisée"],
+      reasons: [
+        "Partenaire officiel vérifié (Trusted Safe Partner)",
+        "Vérifiez tout de même le vendeur tiers et les avis avant commande"
+      ],
       source: "trusted-whitelist"
     });
   }
@@ -274,9 +291,15 @@ app.post("/api/check", async (req, res) => {
 
   if (ai && typeof ai.score === "number" && ai.verdict) {
     const forceHighRisk = safeBrowsing.flagged || Boolean(impersonation);
-    const verdict = forceHighRisk ? "HIGH_RISK" : ai.verdict;
-    const score = forceHighRisk ? 100 : Math.max(0, Math.min(100, ai.score));
+    let verdict = forceHighRisk ? "HIGH_RISK" : ai.verdict;
+    let score = forceHighRisk ? 100 : Math.max(0, Math.min(100, ai.score));
     const reasons = Array.isArray(ai.reasons) ? [...ai.reasons] : [];
+
+    if (signals.category === "casino_betting" && verdict === "LOW_RISK") {
+      verdict = "CAUTION";
+      score = Math.max(score, 45);
+      reasons.unshift("Site de paris / casino : licence et fiabilité des retraits à vérifier");
+    }
 
     if (impersonation) reasons.unshift(impersonation);
     if (safeBrowsing.flagged) {
@@ -297,7 +320,7 @@ app.post("/api/check", async (req, res) => {
   }
 
   const reasons = [];
-  let score = parsed.protocol === "https:" ? 10 : 40;
+  let score = parsed.protocol === "https:" ? 20 : 50;
   if (parsed.protocol !== "https:") reasons.push("Pas de connexion sécurisée (HTTPS)");
 
   if (impersonation) {
@@ -310,12 +333,28 @@ app.post("/api/check", async (req, res) => {
     reasons.unshift(`Signalé par Google Safe Browsing (${safeBrowsing.matches.join(", ") || "menace"})`);
   }
 
-  if (domainAge.ageDays !== null && domainAge.ageDays < 30) {
-    score += 40;
-    reasons.push(`Domaine très récent (${domainAge.ageDays} jours)`);
-  } else if (domainAge.ageDays !== null && domainAge.ageDays < 180) {
+  if (domainAge.registrationDate) {
+    reasons.push(`Créé le ${domainAge.registrationDate} (${domainAge.ageDays} jours)`);
+    if (domainAge.ageDays !== null && domainAge.ageDays < 30) {
+      score += 40;
+      reasons.push("Domaine très récent (< 30 jours)");
+    } else if (domainAge.ageDays !== null && domainAge.ageDays < 180) {
+      score += 20;
+      reasons.push("Domaine récent (< 6 mois)");
+    }
+  } else {
     score += 15;
-    reasons.push(`Domaine récent (${domainAge.ageDays} jours)`);
+    reasons.push("Date de création introuvable via RDAP (prudence)");
+  }
+
+  if (signals.category === "casino_betting") {
+    score += 25;
+    reasons.push("Catégorie casino / paris : risque élevé de pertes ou blocage de retrait");
+  } else if (signals.category === "ecommerce_store") {
+    score += 15;
+    reasons.push("Boutique : impossible de garantir la livraison ou le fournisseur sans avis indépendants");
+    if (!signals.hasShippingInfo) reasons.push("Infos de livraison / retours non détectées");
+    if (!signals.hasContactInfo) reasons.push("Contact / adresse fournisseur non détecté");
   }
 
   if (/(free-spin|bonus-vip|login-verify|claim-reward|whatsapp-promo|gift-card)/i.test(parsed.pathname + parsed.search)) {
@@ -331,13 +370,13 @@ app.post("/api/check", async (req, res) => {
     if (!signals.hasPrivacy) { score += 10; reasons.push("Politique de confidentialité non détectée"); }
   }
 
-  const verdict = safeBrowsing.flagged || impersonation || score >= 60 ? "HIGH_RISK" : score >= 30 ? "CAUTION" : "LOW_RISK";
+  const verdict = safeBrowsing.flagged || impersonation || score >= 60 ? "HIGH_RISK" : score >= 35 ? "CAUTION" : "LOW_RISK";
   return res.json({
     valid: true,
     domain: host,
     score: Math.min(100, score),
     verdict,
-    reasons: reasons.length ? reasons : ["Vérifications techniques de base OK"],
+    reasons: reasons.slice(0, 6),
     safeBrowsing,
     domainAge,
     signals,
